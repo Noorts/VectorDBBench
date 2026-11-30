@@ -32,11 +32,28 @@ class FormatResult(BaseModel):
     serial_qps: float = 0
     concurrent_qps: float = 0
     serial_latency_p99: float = 0
+    serial_latency_p95: float = 0
+    serial_latency_p50: float = 0
     recall: float = 0
+    recall_min: float | None = None
+    recall_p1: float | None = None
+    recall_p5: float | None = None
+    recall_p10: float | None = None
+    st_recall_min_list: list[float | None] = []
+    st_recall_p1_list: list[float | None] = []
+    st_recall_p5_list: list[float | None] = []
+    st_recall_p10_list: list[float | None] = []
+    recall_at: dict[int, float] = {}
     ndcg: float = 0
+    mrr: float = 0
+    payload_profile: str = "ids_only"
+    payload_estimated_bytes_per_query: int = 0
+    dataset_metadata: dict | None = None
     conc_num_list: list[int] = []
     conc_qps_list: list[float] = []
     conc_latency_p99_list: list[float] = []
+    conc_latency_p95_list: list[float] = []
+    conc_latency_p50_list: list[float] = []
     conc_latency_avg_list: list[float] = []
 
 
@@ -64,14 +81,19 @@ def format_results(test_results: list[TestResult], task_label: str) -> list[dict
                         db_label=task_config.db_config.db_label,
                         version=task_config.db_config.version,
                         note=task_config.db_config.note,
-                        params=task_config.db_case_config.dict(),
+                        params=task_config.db_case_config.model_dump(),
                         case_name=case.name,
                         dataset=dataset.full_name,
-                        dim=dataset.dim,
+                        dim=getattr(dataset, "dim", 0),
                         filter_type=filter_.type.name,
                         filter_rate=filter_.filter_rate,
                         k=task_config.case_config.k,
+                        dataset_metadata=(
+                            case_result.dataset_metadata.model_dump(mode="json")
+                            if case_result.dataset_metadata is not None
+                            else None
+                        ),
                         **metrics,
-                    ).dict()
+                    ).model_dump()
                 )
     return results

@@ -78,9 +78,21 @@ class QdrantCloud(VectorDB):
             >>>     self.search_embedding()
         """
         self.qdrant_client = QdrantClient(**self.db_config)
-        yield
-        self.qdrant_client = None
-        del self.qdrant_client
+        benchmark_failed = False
+        try:
+            yield
+        except BaseException:
+            benchmark_failed = True
+            raise
+        finally:
+            try:
+                self.qdrant_client.close()
+            except Exception:
+                if not benchmark_failed:
+                    raise
+                log.exception("Failed to close Qdrant client after a benchmark error")
+            finally:
+                del self.qdrant_client
 
     def optimize(self, data_size: int | None = None):
         assert self.qdrant_client, "Please call self.init() before"
@@ -198,14 +210,17 @@ class QdrantCloud(VectorDB):
         """
         assert self.qdrant_client is not None
 
-        res = self.qdrant_client.search(
+        points_res = self.qdrant_client.query_points(
             collection_name=self.collection_name,
-            query_vector=query,
+            query=query,
             limit=k,
             query_filter=self.query_filter,
             search_params=self.db_case_config.search_param(),
             with_payload=self.db_case_config.with_payload,
+            timeout=timeout,
         )
+
+        res = points_res.points
 
         return [r.id for r in res]
 

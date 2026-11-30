@@ -12,12 +12,13 @@ import numpy as np
 from hdrh.histogram import HdrHistogram
 
 from vectordb_bench.backend.filter import Filter, FilterOp, non_filter
+from vectordb_bench.backend.payload import PayloadProfile
+from vectordb_bench.backend.workload import WorkloadKind
 
 from ... import config
 from ...models import ConcurrencySlotTimeoutError
 from ..clients import api
 
-NUM_PER_BATCH = config.NUM_PER_BATCH
 log = logging.getLogger(__name__)
 
 # HDR Histogram constants
@@ -45,12 +46,39 @@ class MultiProcessingSearchRunner:
         concurrencies: Iterable[int] = config.NUM_CONCURRENCY,
         duration: int = config.CONCURRENCY_DURATION,
         concurrency_timeout: int = config.CONCURRENCY_TIMEOUT,
+        payload_profile: PayloadProfile = PayloadProfile.IDS_ONLY,
+        tenant_labels: list[str] | None = None,
+        workload_kind: WorkloadKind = WorkloadKind.VECTOR,
+        nq: int = 1,
         test_attrs: list[dict] | None = None,
         force_load_index: bool = False,
     ):
         self.db = db
+        if nq < 1:
+            raise ValueError("nq must be positive")
+        if nq > 1 and (workload_kind != WorkloadKind.VECTOR or not db.supports_batch_search):
+            raise NotImplementedError("nq > 1 requires a backend with batch vector search support")
+        self.nq = nq
         self.k = k
         self.filters = filters
+        self.workload_kind = workload_kind
+        self.payload_profile = payload_profile
+        self.tenant_labels = tenant_labels or []
+        if self.workload_kind == WorkloadKind.FULL_TEXT:
+            self._search_func = self.db.search_documents
+        elif self.workload_kind == WorkloadKind.VECTOR:
+            self._search_func = self._search_embedding
+        else:
+            msg = f"Unsupported search workload: {workload_kind}"
+            raise NotImplementedError(msg)
+        if self.workload_kind == WorkloadKind.VECTOR and not self.db.supports_payload_profile(self.payload_profile):
+            msg = f"{self.db.name} does not support payload_profile={self.payload_profile.value}"
+            raise NotImplementedError(msg)
+        if self.workload_kind == WorkloadKind.FULL_TEXT and not self.db.supports_document_payload_profile(
+            self.payload_profile
+        ):
+            msg = f"{self.db.name} does not support document payload_profile={self.payload_profile.value}"
+            raise NotImplementedError(msg)
         self.concurrencies = concurrencies
         self.duration = duration
         self.concurrency_timeout = concurrency_timeout
@@ -60,12 +88,69 @@ class MultiProcessingSearchRunner:
         self.test_data = test_data
         log.debug(f"Number of test queries: {len(test_data)}")
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_search_func", None)
+        return state
+
+    def __setstate__(self, state: dict):
+        self.__dict__.update(state)
+        if self.workload_kind == WorkloadKind.FULL_TEXT:
+            self._search_func = self.db.search_documents
+        elif self.workload_kind == WorkloadKind.VECTOR:
+            self._search_func = self._search_embedding
+        else:
+            msg = f"Unsupported search workload: {self.workload_kind}"
+            raise NotImplementedError(msg)
+
+    def _search_embedding(
+        self, emb: list[float] | list[list[float]], tenant: str | None = None
+    ) -> list[int] | list[list[int]]:
+        search = self.db.search_embedding if self.nq == 1 else self.db.search_embeddings
+        if tenant is None:
+            if self.payload_profile == PayloadProfile.IDS_ONLY:
+                return search(emb, self.k)
+            return search(emb, self.k, payload_profile=self.payload_profile)
+        if self.payload_profile == PayloadProfile.IDS_ONLY:
+            return search(emb, self.k, tenant=tenant)
+        return search(emb, self.k, payload_profile=self.payload_profile, tenant=tenant)
+
+    def _search_once(self, query: list[float] | list[list[float]] | str, tenant_rng: random.Random | None = None):
+        if self.workload_kind == WorkloadKind.FULL_TEXT:
+            if self.payload_profile == PayloadProfile.IDS_ONLY:
+                return self._search_func(query, self.k)
+            return self._search_func(query, self.k, payload_profile=self.payload_profile)
+        tenant = (
+            self.tenant_labels[tenant_rng.randrange(len(self.tenant_labels))]
+            if tenant_rng is not None and self.tenant_labels
+            else None
+        )
+        results = self._search_func(query, tenant=tenant)
+        if self.nq > 1 and len(results) != len(query):
+            raise RuntimeError("Batch search must return one result list per query")
+        return results
+
+    def _query_at(self, test_data: list, idx: int):
+        if self.nq == 1:
+            return test_data[idx]
+        # Wrap around to keep every throughput request at exactly nq vectors.
+        return [test_data[(idx + offset) % len(test_data)] for offset in range(self.nq)]
+
     def search(
         self,
         test_data: list[list[float]],
         q: mp.Queue,
         cond: mp.Condition,
-    ) -> tuple[int, float]:
+    ) -> tuple[int, float, list[float]]:
+        count, total_dur, latencies, _ = self._search_with_finish_time(test_data, q, cond)
+        return count, total_dur, latencies
+
+    def _search_with_finish_time(
+        self,
+        test_data: list[list[float]],
+        q: mp.Queue,
+        cond: mp.Condition,
+    ) -> tuple[int, float, list[float], float]:
         # sync all process
         q.put(1)
         with cond:
@@ -78,7 +163,7 @@ class MultiProcessingSearchRunner:
 
         with self.db.init():
             # Run a dummy search query with NonFilter to force the full table and index into memory.
-            if self.force_load_index:
+            if self.force_load_index and self.workload_kind == WorkloadKind.VECTOR:
                 log.info(f"{mp.current_process().name:16} Running dummy search query to force table and index into memory")
                 self.db.prepare_filter(Filter(type=FilterOp.NonFilter))
                 dim = len(test_data[0])
@@ -88,6 +173,7 @@ class MultiProcessingSearchRunner:
                 self.db.prepare_filter(self.filters)
 
             num, idx = len(test_data), random.randint(0, len(test_data) - 1)
+            tenant_rng = random.Random(mp.current_process().pid or 0)
 
             start_time = time.perf_counter()
             count = 0
@@ -97,14 +183,14 @@ class MultiProcessingSearchRunner:
                     self.db.prepare_filter(self.filters, self.test_attrs[idx])
                 s = time.perf_counter()
                 try:
-                    self.db.search_embedding(test_data[idx], self.k)
-                    count += 1
+                    self._search_once(self._query_at(test_data, idx), tenant_rng=tenant_rng)
+                    count += self.nq
                     latencies.append(time.perf_counter() - s)
                 except Exception as e:
                     log.warning(f"VectorDB search_embedding error: {e}")
 
                 # loop through the test data
-                idx = idx + 1 if idx < num - 1 else 0
+                idx = (idx + self.nq) % num
 
                 if count % 500 == 0:
                     log.debug(
@@ -112,13 +198,15 @@ class MultiProcessingSearchRunner:
                         f"search_count={count:4}, latest_latency={time.perf_counter()-s:.6f}"
                     )
 
+            finished_at = time.perf_counter()
+
         total_dur = round(time.perf_counter() - start_time, 4)
         log.info(
             f"{mp.current_process().name:16} Search for {self.duration}s: "
             f"actual_duration={total_dur}s, count={count}, qps in this process: {round(count / total_dur, 4):3}"
         )
 
-        return (count, total_dur, latencies)
+        return (count, total_dur, latencies, finished_at)
 
     @staticmethod
     def get_mp_context():
@@ -133,6 +221,7 @@ class MultiProcessingSearchRunner:
         conc_latency_p99_list = []
         conc_latency_p95_list = []
         conc_latency_avg_list = []
+        conc_latency_p50_list = []
         try:
             for conc in self.concurrencies:
                 with mp.Manager() as m:
@@ -142,7 +231,9 @@ class MultiProcessingSearchRunner:
                         max_workers=conc,
                     ) as executor:
                         log.info(f"Start search {self.duration}s in concurrency {conc}, filters: {self.filters}")
-                        future_iter = [executor.submit(self.search, self.test_data, q, cond) for i in range(conc)]
+                        future_iter = [
+                            executor.submit(self._search_with_finish_time, self.test_data, q, cond) for i in range(conc)
+                        ]
                         # Sync all processes
                         self._wait_for_queue_fill(q, size=conc)
 
@@ -152,11 +243,12 @@ class MultiProcessingSearchRunner:
 
                         start = time.perf_counter()
                         all_count = sum([r.result()[0] for r in future_iter])
+                        # The workers stop their clocks before returning their results.
+                        finished_at = max(r.result()[3] for r in future_iter)
+                        cost = finished_at - start
                         latencies = sum([r.result()[2] for r in future_iter], start=[])
-                        latency_p99 = np.percentile(latencies, 99)
-                        latency_p95 = np.percentile(latencies, 95)
-                        latency_avg = np.mean(latencies)
-                        cost = time.perf_counter() - start
+                        latency_p99, latency_p95, latency_p50, latency_avg = self._latency_summary(latencies)
+                        result_processing_dur = time.perf_counter() - finished_at
 
                         qps = round(all_count / cost, 4)
                         conc_num_list.append(conc)
@@ -164,7 +256,9 @@ class MultiProcessingSearchRunner:
                         conc_latency_p99_list.append(latency_p99)
                         conc_latency_p95_list.append(latency_p95)
                         conc_latency_avg_list.append(latency_avg)
+                        conc_latency_p50_list.append(latency_p50)
                         log.info(f"End search in concurrency {conc}: dur={cost}s, total_count={all_count}, qps={qps}")
+                        log.info(f"Result processing in concurrency {conc}: dur={result_processing_dur}s")
 
                 if qps > max_qps:
                     max_qps = qps
@@ -189,6 +283,7 @@ class MultiProcessingSearchRunner:
             conc_latency_p99_list,
             conc_latency_p95_list,
             conc_latency_avg_list,
+            conc_latency_p50_list,
         )
 
     def _wait_for_queue_fill(self, q: Queue, size: int):
@@ -210,30 +305,42 @@ class MultiProcessingSearchRunner:
     def stop(self) -> None:
         pass
 
-    def _aggregate_latency_stats(self, res: list) -> tuple[float, float, float]:
+    @staticmethod
+    def _latency_summary(latencies: list[float]) -> tuple[float, float, float, float]:
+        if not latencies:
+            return 0, 0, 0, 0
+        return (
+            float(np.percentile(latencies, 99)),
+            float(np.percentile(latencies, 95)),
+            float(np.percentile(latencies, 50)),
+            float(np.mean(latencies)),
+        )
+
+    def _aggregate_latency_stats(self, res: list) -> tuple[float, float, float, float]:
         """Aggregate latency stats from worker processes.
 
         Returns:
-            tuple: (p99, p95, avg) latencies in seconds
+            tuple: (p99, p95, p50, avg) latencies in seconds
         """
         latency_stats_list = [r[2] for r in res if r[2] and r[2].get("count", 0) > 0]
 
         if not latency_stats_list:
-            return 0, 0, 0
+            return 0, 0, 0, 0
 
         total_query_count = sum(stats["count"] for stats in latency_stats_list)
 
         if total_query_count == 0:
-            return 0, 0, 0
+            return 0, 0, 0, 0
 
         # Use max for conservative percentile estimate
         latency_p99 = max(stats["p99"] for stats in latency_stats_list)
         latency_p95 = max(stats["p95"] for stats in latency_stats_list)
+        latency_p50 = max(stats["p50"] for stats in latency_stats_list)
 
         # Weighted average
         latency_avg = sum(stats["avg"] * stats["count"] for stats in latency_stats_list) / total_query_count
 
-        return latency_p99, latency_p95, latency_avg
+        return latency_p99, latency_p95, latency_p50, latency_avg
 
     def run_by_dur(self, duration: int) -> tuple[float, float]:
         """
@@ -243,7 +350,7 @@ class MultiProcessingSearchRunner:
         """
         return self._run_by_dur(duration)
 
-    def _run_by_dur(self, duration: int) -> tuple[float, float, list, list, list, list, list]:
+    def _run_by_dur(self, duration: int) -> tuple[float, float, list, list, list, list, list, list]:
         """
         Returns:
             float: largest qps
@@ -253,6 +360,7 @@ class MultiProcessingSearchRunner:
             list: p99 latencies at each concurrency
             list: p95 latencies at each concurrency
             list: avg latencies at each concurrency
+            list: p50 latencies at each concurrency
         """
         max_qps = 0
         conc_num_list = []
@@ -260,6 +368,7 @@ class MultiProcessingSearchRunner:
         conc_latency_p99_list = []
         conc_latency_p95_list = []
         conc_latency_avg_list = []
+        conc_latency_p50_list = []
         try:
             for conc in self.concurrencies:
                 with mp.Manager() as m:
@@ -285,23 +394,26 @@ class MultiProcessingSearchRunner:
                         res = [r.result() for r in future_iter]
                         all_success_count = sum([r[0] for r in res])
                         all_failed_count = sum([r[1] for r in res])
-                        failed_rate = all_failed_count / (all_failed_count + all_success_count)
+                        total_count = all_failed_count + all_success_count
+                        failed_rate = all_failed_count / total_count if total_count > 0 else 0
                         cost = time.perf_counter() - start
 
                         qps = round(all_success_count / cost, 4)
 
-                        latency_p99, latency_p95, latency_avg = self._aggregate_latency_stats(res)
+                        latency_p99, latency_p95, latency_p50, latency_avg = self._aggregate_latency_stats(res)
 
                         conc_num_list.append(conc)
                         conc_qps_list.append(qps)
                         conc_latency_p99_list.append(latency_p99)
                         conc_latency_p95_list.append(latency_p95)
                         conc_latency_avg_list.append(latency_avg)
+                        conc_latency_p50_list.append(latency_p50)
 
                         log.info(
                             f"End search in concurrency {conc}: dur={cost}s, failed_rate={failed_rate}, "
                             f"all_success_count={all_success_count}, all_failed_count={all_failed_count}, qps={qps}, "
-                            f"p99={latency_p99:.4f}s, p95={latency_p95:.4f}s, avg={latency_avg:.4f}s",
+                            f"p99={latency_p99:.4f}s, p95={latency_p95:.4f}s, "
+                            f"p50={latency_p50:.4f}s, avg={latency_avg:.4f}s",
                         )
                 if qps > max_qps:
                     max_qps = qps
@@ -327,6 +439,7 @@ class MultiProcessingSearchRunner:
             conc_latency_p99_list,
             conc_latency_p95_list,
             conc_latency_avg_list,
+            conc_latency_p50_list,
         )
 
     def search_by_dur(
@@ -334,9 +447,9 @@ class MultiProcessingSearchRunner:
     ) -> tuple[int, int, dict]:
         """
         Returns:
-            int: successful requests count
-            int: failed requests count
-            dict: latency statistics with p99, p95, avg, count (computed via HDR Histogram)
+            int: successful query vectors count (requests for full-text search)
+            int: failed query vectors count (requests for full-text search)
+            dict: latency statistics with p99, p95, p50, avg, count (computed via HDR Histogram)
         """
         # sync all process
         q.put(1)
@@ -345,7 +458,7 @@ class MultiProcessingSearchRunner:
 
         with self.db.init():
             # Run a dummy search query with NonFilter to force the full table and index into memory.
-            if self.force_load_index:
+            if self.force_load_index and self.workload_kind == WorkloadKind.VECTOR:
                 log.info(f"{mp.current_process().name:16} Running dummy search query to force table and index into memory")
                 self.db.prepare_filter(Filter(type=FilterOp.NonFilter))
                 dim = len(test_data[0])
@@ -367,20 +480,20 @@ class MultiProcessingSearchRunner:
                     self.db.prepare_filter(self.filters, self.test_attrs[idx])
                 s = time.perf_counter()
                 try:
-                    self.db.search_embedding(test_data[idx], self.k)
-                    success_count += 1
+                    self._search_once(self._query_at(test_data, idx))
+                    success_count += self.nq
                     latency_us = int((time.perf_counter() - s) * US_TO_SECONDS)
-                    histogram.record_value(min(latency_us, HDR_HISTOGRAM_MAX_US))
+                    histogram.record_value(max(HDR_HISTOGRAM_MIN_US, min(latency_us, HDR_HISTOGRAM_MAX_US)))
                 except Exception as e:
-                    failed_cnt += 1
+                    failed_cnt += self.nq
                     # reduce log
-                    if failed_cnt <= 3:
+                    if failed_cnt <= 3 * self.nq:
                         log.warning(f"VectorDB search_embedding error: {e}")
                     else:
                         log.debug(f"VectorDB search_embedding error: {e}")
 
                 # loop through the test data
-                idx = idx + 1 if idx < num - 1 else 0
+                idx = (idx + self.nq) % num
 
                 if success_count % 500 == 0:
                     log.debug(
@@ -398,6 +511,7 @@ class MultiProcessingSearchRunner:
         latency_stats = {
             "p99": histogram.get_value_at_percentile(99) / US_TO_SECONDS,
             "p95": histogram.get_value_at_percentile(95) / US_TO_SECONDS,
+            "p50": histogram.get_value_at_percentile(50) / US_TO_SECONDS,
             "avg": histogram.get_mean_value() / US_TO_SECONDS,
             "count": histogram.get_total_count(),
         }

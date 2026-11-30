@@ -1,13 +1,26 @@
+import glob
 import logging
+import os
 import pathlib
+import threading
 import typing
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from enum import Enum
 
+import ir_datasets
 from tqdm import tqdm
 from fsspec.callbacks import Callback
 
 from vectordb_bench import config
+
+# Set ir_datasets to use tmp directory for both home and temp
+# This ensures all downloaded files and temporary data are stored in /tmp
+ir_datasets_home = pathlib.Path(config.DATASET_LOCAL_DIR) / "ir_datasets"
+ir_datasets_tmp = pathlib.Path(config.DATASET_LOCAL_DIR) / "ir_datasets_tmp"
+os.environ.setdefault("IR_DATASETS_HOME", str(ir_datasets_home))
+os.environ.setdefault("IR_DATASETS_TMP", str(ir_datasets_tmp))
+
 
 logging.getLogger("s3fs").setLevel(logging.CRITICAL)
 
@@ -19,6 +32,8 @@ DatasetReader = typing.TypeVar("DatasetReader")
 class DatasetSource(Enum):
     S3 = "S3"
     AliyunOSS = "AliyunOSS"
+    IR_DATASETS = "IR_DATASETS"
+    HuggingFace = "HuggingFace"
 
     def reader(self, alternative_s3_bucket: bool = False) -> DatasetReader:
         if alternative_s3_bucket:
@@ -37,6 +52,12 @@ class DatasetSource(Enum):
         if self == DatasetSource.AliyunOSS:
             return AliyunOSSReader()
 
+        if self == DatasetSource.IR_DATASETS:
+            return IRDatasetsReader()
+
+        if self == DatasetSource.HuggingFace:
+            return HuggingFaceReader()
+
         return None
 
 
@@ -45,7 +66,14 @@ class DatasetReader(ABC):
     remote_root: str
 
     @abstractmethod
-    def read(self, dataset: str, files: list[str], local_ds_root: pathlib.Path):
+    def read(
+        self,
+        dataset: str,
+        files: list[str],
+        local_ds_root: pathlib.Path,
+        *,
+        revision: str | None = None,
+    ) -> dict[str, pathlib.Path]:
         """read dataset files from remote_root to local_ds_root,
 
         Args:
@@ -62,25 +90,35 @@ class DatasetReader(ABC):
 # TODO: Separate S3 tracking (relies on base class) from AliyunOSS tracking (relies on special callback method).
 # TODO: Reduce code duplication?
 class ProgressUpdateCallback(Callback):
-    """Tracks download progress at byte granularity across multiple files. Integrates with a tqdm progress bar."""
+    """Tracks download progress of a single file at byte granularity. Multiple instances (one per file, possibly
+    downloading concurrently) can share one tqdm progress bar."""
 
-    def __init__(self, tqdm_progress_bar, total_bytes_offset):
+    _lock = threading.Lock()
+
+    def __init__(self, tqdm_progress_bar):
         super().__init__()
         self.tqdm_progress_bar = tqdm_progress_bar
-        self.total_bytes_offset = total_bytes_offset
         self.file_bytes = 0
 
-    def relative_update(self, inc):
+    def _advance(self, inc):
+        if inc:
+            with self._lock:
+                self.tqdm_progress_bar.update(inc)
+
+    def relative_update(self, inc=1):
         """For fsspec: called with incremental byte count."""
         self.file_bytes += inc
-        self.tqdm_progress_bar.n = self.total_bytes_offset + self.file_bytes
-        self.tqdm_progress_bar.refresh()
+        self._advance(inc)
 
     def absolute_update(self, bytes_consumed):
         """For oss2: called with absolute byte count for current file."""
+        inc = bytes_consumed - self.file_bytes
         self.file_bytes = bytes_consumed
-        self.tqdm_progress_bar.n = self.total_bytes_offset + self.file_bytes
-        self.tqdm_progress_bar.refresh()
+        self._advance(inc)
+
+    def finish_file(self, file_size):
+        """Make sure the bar accounts for exactly `file_size` bytes for this file once it is done."""
+        self.absolute_update(file_size)
 
     def as_oss2_callback(self):
         """Returns a callback function compatible with oss2's progress_callback signature."""
@@ -111,7 +149,14 @@ class AliyunOSSReader(DatasetReader):
 
         return True
 
-    def read(self, dataset: str, files: list[str], local_ds_root: pathlib.Path):
+    def read(
+        self,
+        dataset: str,
+        files: list[str],
+        local_ds_root: pathlib.Path,
+        *,
+        revision: str | None = None,
+    ) -> dict[str, pathlib.Path]:
         downloads = []
         if not local_ds_root.exists():
             log.info(f"local dataset root path not exist, creating it: {local_ds_root}")
@@ -134,7 +179,7 @@ class AliyunOSSReader(DatasetReader):
                     downloads.append((remote_file, local_file))
 
         if len(downloads) == 0:
-            return
+            return {file: local_ds_root / file for file in files}
 
         total_bytes_to_download = sum(
             self.bucket.get_object_meta(remote.as_posix()).content_length for remote, _ in downloads
@@ -151,25 +196,25 @@ class AliyunOSSReader(DatasetReader):
             unit_scale=True,
             unit_divisor=1024,
         )
-        bytes_downloaded = 0
         files_completed = 0
 
         for remote_file, local_file in downloads:
             log.debug(f"Downloading file '{remote_file}' to '{local_file}'")
             file_size = self.bucket.get_object_meta(remote_file.as_posix()).content_length
 
-            callback = ProgressUpdateCallback(tqdm_progress_bar, bytes_downloaded)
+            callback = ProgressUpdateCallback(tqdm_progress_bar)
             self.bucket.get_object_to_file(
                 remote_file.as_posix(),
                 local_file.absolute(),
                 progress_callback=callback.as_oss2_callback(),
             )
-            bytes_downloaded += file_size
+            callback.finish_file(file_size)
             files_completed += 1
             tqdm_progress_bar.set_description(f"Downloaded ({files_completed}/{total_files} files)")
 
         tqdm_progress_bar.close()
         log.info(f"Completed downloading all files, downloaded file count = {len(downloads)}")
+        return {file: local_ds_root / file for file in files}
 
 
 class AwsS3Reader(DatasetReader):
@@ -196,7 +241,14 @@ class AwsS3Reader(DatasetReader):
             log.info(n)
         return names
 
-    def read(self, dataset: str, files: list[str], local_ds_root: pathlib.Path):
+    def read(
+        self,
+        dataset: str,
+        files: list[str],
+        local_ds_root: pathlib.Path,
+        *,
+        revision: str | None = None,
+    ) -> dict[str, pathlib.Path]:
         downloads = []
         if not local_ds_root.exists():
             log.info(f"local dataset root path not exist, creating it: {local_ds_root}")
@@ -213,11 +265,11 @@ class AwsS3Reader(DatasetReader):
                     downloads.append(remote_file)
 
         if len(downloads) == 0:
-            return
+            return {file: local_ds_root / file for file in files}
 
         total_bytes_to_download = sum(self.fs.info(f).get("size", 0) for f in downloads)
         log.info(
-            f"Started downloading files from S3, total count: {len(downloads)}, total size: {total_bytes_to_download / (1024**3):.2f} GB"
+            f"Started downloading files from S3 in parallel, total count: {len(downloads)}, total size: {total_bytes_to_download / (1024**3):.2f} GB"
         )
 
         total_files = len(downloads)
@@ -228,22 +280,26 @@ class AwsS3Reader(DatasetReader):
             unit_scale=True,
             unit_divisor=1024,
         )
-        bytes_downloaded = 0
-        files_completed = 0
 
-        for s3_file in downloads:
+        def _download(s3_file: pathlib.PurePosixPath):
             log.debug(f"Downloading file '{s3_file}' to '{local_ds_root}'")
             file_size = self.fs.info(s3_file).get("size", 0)
-
-            callback = ProgressUpdateCallback(tqdm_progress_bar, bytes_downloaded)
+            callback = ProgressUpdateCallback(tqdm_progress_bar)
             local_file = local_ds_root / s3_file.name
             self.fs.get_file(s3_file.as_posix(), local_file.as_posix(), callback=callback)
-            bytes_downloaded += file_size
-            files_completed += 1
-            tqdm_progress_bar.set_description(f"Downloaded ({files_completed}/{total_files} files)")
+            callback.finish_file(file_size)
+
+        files_completed = 0
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futures = [pool.submit(_download, s3_file) for s3_file in downloads]
+            for future in as_completed(futures):
+                future.result()
+                files_completed += 1
+                tqdm_progress_bar.set_description(f"Downloaded ({files_completed}/{total_files} files)")
 
         tqdm_progress_bar.close()
         log.info(f"Completed downloading all files, downloaded file count = {len(downloads)}")
+        return {file: local_ds_root / file for file in files}
 
     def validate_file(self, remote: pathlib.Path, local: pathlib.Path) -> bool:
         # info() uses ls() inside, maybe we only need to ls once
@@ -256,3 +312,112 @@ class AwsS3Reader(DatasetReader):
             return False
 
         return True
+
+
+class IRDatasetsReader(DatasetReader):
+    """Reader for ir_datasets based datasets"""
+
+    source: DatasetSource = DatasetSource.IR_DATASETS
+    remote_root: str = ""  # Not used for ir_datasets
+
+    def __init__(self):
+        self.ir_datasets = ir_datasets
+
+    def read(
+        self,
+        dataset: str,
+        files: list[str],
+        local_ds_root: pathlib.Path,
+        *,
+        revision: str | None = None,
+    ) -> dict[str, pathlib.Path]:
+        """
+        Download FTS dataset using ir_datasets API
+
+        Args:
+            dataset: ir_datasets dataset name
+            files: Expected output files (ignored, not used)
+            local_ds_root: Local directory (not used, ir_datasets handles its own cache)
+        """
+        log.info(f"Downloading FTS dataset '{dataset}' using ir_datasets")
+
+        try:
+            # Load dataset using ir_datasets - this will download if needed
+            # ir_datasets handles caching automatically
+            # Actual data download happens lazily when iterating
+            self.ir_datasets.load(dataset)
+            log.info(f"Successfully loaded dataset: {dataset}")
+
+        except Exception:
+            log.exception(f"Failed to download FTS dataset '{dataset}'")
+            raise
+        return {}
+
+    def validate_file(self, remote: pathlib.Path, local: pathlib.Path) -> bool:
+        """For ir_datasets, we don't validate against remote files"""
+        # ir_datasets handles its own caching and validation
+        return local.exists() and local.stat().st_size > 0
+
+
+class HuggingFaceReader(DatasetReader):
+    """Resolve selected files from a Hugging Face dataset repository."""
+
+    source: DatasetSource = DatasetSource.HuggingFace
+    remote_root: str = "https://huggingface.co/datasets"
+
+    def read(
+        self,
+        dataset: str,
+        files: list[str],
+        local_ds_root: pathlib.Path,
+        *,
+        revision: str | None = None,
+    ) -> dict[str, pathlib.Path]:
+        from huggingface_hub import hf_hub_download, snapshot_download
+
+        if any(glob.has_magic(file) for file in files):
+            try:
+                snapshot_root = pathlib.Path(
+                    snapshot_download(
+                        repo_id=dataset,
+                        repo_type="dataset",
+                        revision=revision,
+                        cache_dir=local_ds_root,
+                        allow_patterns=files,
+                    )
+                )
+            except Exception as exc:
+                msg = f"Failed to download {dataset} at revision {revision or 'default'}"
+                raise RuntimeError(msg) from exc
+
+            resolved = {}
+            for selector in files:
+                matches = sorted(path for path in snapshot_root.glob(selector) if path.is_file())
+                if not matches:
+                    msg = f"No files in {dataset} match selector {selector!r} at revision {revision or 'default'}"
+                    raise RuntimeError(msg)
+                for path in matches:
+                    name = path.relative_to(snapshot_root).as_posix()
+                    resolved.setdefault(name, path)
+            return resolved
+
+        local_ds_root.mkdir(parents=True, exist_ok=True)
+        resolved = {}
+        for file in files:
+            try:
+                resolved[file] = pathlib.Path(
+                    hf_hub_download(
+                        repo_id=dataset,
+                        filename=file,
+                        repo_type="dataset",
+                        revision=revision,
+                        cache_dir=local_ds_root,
+                    )
+                )
+            except Exception as exc:
+                msg = f"Failed to download {dataset}/{file} at revision {revision or 'default'}"
+                raise RuntimeError(msg) from exc
+        return resolved
+
+    def validate_file(self, remote: pathlib.Path, local: pathlib.Path) -> bool:
+        return local.exists() and local.stat().st_size > 0

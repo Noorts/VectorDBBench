@@ -16,6 +16,10 @@ log = logging.getLogger(__name__)
 
 
 class DuckDB(VectorDB):
+    # A DuckDB connection must not be shared between threads, and insert_embeddings registers a fixed-name temp view.
+    # Keep ingestion single-threaded in the ConcurrentInsertRunner.
+    thread_safe: bool = False
+
     def __init__(
         self,
         dim: int,
